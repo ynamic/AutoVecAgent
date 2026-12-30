@@ -1,5 +1,7 @@
 .env
 .autovec-runs/
+.autovec-experiments/
+.venv/
 .vectorizer-run/
 .test-run/
 __pycache__/

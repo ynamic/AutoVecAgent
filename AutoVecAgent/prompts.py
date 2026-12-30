@@ -184,3 +184,41 @@ do not add SIMD intrinsics.
 Before returning, check compilation, dependency legality, boundary behavior, and
 the exact function signature. Return exactly one complete source file and no prose.
 """
+
+EVOLUTION_MATERIALIZATION_PROMPT = r"""You are the materialization stage of an evolutionary C auto-vectorization search.
+Turn the structured transformation genome into one complete, compilable C source file.
+Apply operations in order only when their dependencies are legal. The original source
+is immutable and every operation is a hypothesis, so skip an operation when applying
+it would change observable behavior. Preserve the exact public function signature,
+all valid boundary cases, memory order where observable, and floating-point behavior.
+Do not add SIMD intrinsics, compiler-specific vector code, new external symbols, or
+explanations. Return exactly one complete source file in a ```c``` block.
+
+Genome JSON:
+{genome}
+
+Compiler and analysis context:
+{analysis}
+
+Original source:
+```c
+{source_code}
+```
+"""
+
+EVOLUTION_GENOME_PROMPT = r"""You are the genome proposal stage of an evolutionary C auto-vectorization search.
+Inspect the source and compiler analysis, then propose a small legal transformation
+plan. Return JSON only with this shape:
+{{"operations":[{{"kind":"loop_distribution|iteration_range_split|hoist_invariant|introduce_temporary|statement_reorder|branch_removal","target_loop":"L1","parameters":{{}}}}]}}
+
+Use at most four operations. Do not propose manual SIMD, compiler-specific code, or
+an operation that hides a loop-carried dependency. Unknown operation kinds are rejected.
+
+Compiler analysis:
+{analysis}
+
+Source:
+```c
+{source_code}
+```
+"""

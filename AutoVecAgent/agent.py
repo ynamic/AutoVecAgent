@@ -3,26 +3,46 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import operator
 import random
 import re
 import shlex
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Annotated, Any, TypedDict
 
 from dotenv import load_dotenv
 from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI
 from langgraph.graph import END, START, StateGraph
+from langgraph.types import Send
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(PROJECT_ROOT / "deepagents"))
 
 from deepagents import create_deep_agent
 from deepagents.backends import FilesystemBackend
+
+from evolution import (
+    EvolutionConfig,
+    Genome,
+    Individual,
+    accepted as evolution_accepted,
+    crossover_genomes,
+    deduplicate_individuals,
+    fitness_value,
+    mutate_genome,
+    ranking_key,
+    seed_genomes,
+    select_elites,
+    source_digest,
+    tournament,
+)
+from harness import evaluate_candidate, run_benchmark
 
 from prompts import (
     COORDINATOR_PROMPT,
@@ -32,6 +52,8 @@ from prompts import (
     TRANSFORMATION_PROMPT,
     VERIFY_DRIVER_PROMPT,
     ITERATION_RULES,
+    EVOLUTION_GENOME_PROMPT,
+    EVOLUTION_MATERIALIZATION_PROMPT,
 )
 
 AGENT_PLAN_BASE_URL = "https://ark.cn-beijing.volces.com/api/plan/v3"
@@ -65,6 +87,37 @@ class VectorizerState(TypedDict, total=False):
     reason: str
     history: list[dict[str, Any]]
     best_source_path: str
+
+
+class EvolutionState(TypedDict, total=False):
+    source_path: str
+    work_dir: str
+    source_code: str
+    generation: int
+    max_generations: int
+    population_size: int
+    elite_count: int
+    mutation_rate: float
+    crossover_rate: float
+    immigrant_rate: float
+    variation_mode: str
+    stop_on_accept: bool
+    ever_accepted: bool
+    seed: int
+    min_speedup: float
+    p95_limit: float
+    max_workers: int
+    population: list[dict[str, Any]]
+    archive: list[dict[str, Any]]
+    history: list[dict[str, Any]]
+    best_code: str
+    best_evaluation: dict[str, Any]
+    best_source_path: str
+    loop_analysis: str
+    compiler_feedback: str
+    accepted: bool
+    status: str
+    reason: str
 
 
 class RoleAgent:
@@ -129,6 +182,12 @@ def save_json(work_dir: str, filename: str, value: Any) -> None:
     Path(work_dir, filename).write_text(json.dumps(value, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
 
 
+def append_jsonl(work_dir: str, filename: str, value: Any) -> None:
+    path = Path(work_dir, filename)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(value, ensure_ascii=False, default=str) + "\n")
+
+
 def resolve_workspace_path(value: str) -> Path:
     path = Path(value).expanduser()
     if not path.is_absolute():
@@ -147,6 +206,8 @@ def prepare(state: VectorizerState) -> dict[str, Any]:
     (work_dir / "source.c").write_text(code, encoding="utf-8")
     save_json(work_dir, "run.json", {
         "source": str(source),
+        "search_mode": "single",
+        "variation_mode": "single",
         "seed": state["seed"],
         "max_iterations": state["max_iterations"],
         "min_speedup": state.get("min_speedup", 1.05),
@@ -278,6 +339,418 @@ def route(state: VectorizerState) -> str:
     return "finish" if state.get("status") == "finished" else "continue"
 
 
+def _json_object(text: str) -> dict[str, Any]:
+    """Extract the first JSON object from a model response."""
+
+    blocks = re.findall(r"```(?:json)?\s*(.*?)```", text, re.DOTALL | re.IGNORECASE)
+    candidates = blocks + [text]
+    for candidate in candidates:
+        candidate = candidate.strip()
+        try:
+            value = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, dict):
+            return value
+    return {}
+
+
+def _materialize_genome(
+    state: EvolutionState,
+    genome: Genome,
+    role: RoleAgent,
+) -> tuple[str, str]:
+    """Ask the model to turn a genome into source, returning source and error."""
+
+    if not genome.operations:
+        return state["source_code"], ""
+    prompt = EVOLUTION_MATERIALIZATION_PROMPT.format(
+        genome=json.dumps(genome.to_dict(), ensure_ascii=False, indent=2),
+        analysis=(state.get("compiler_feedback", "") + "\n" + state.get("loop_analysis", "")),
+        source_code=state["source_code"],
+    )
+    try:
+        response = role.invoke(prompt)
+        append_jsonl(state["work_dir"], "llm_calls.jsonl", {
+            "stage": "materialize",
+            "genome": genome.to_dict(),
+            "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+            "response": response,
+        })
+        source = extract_source(response)
+    except Exception as exc:  # model failure becomes a rejected individual
+        append_jsonl(state["work_dir"], "llm_calls.jsonl", {
+            "stage": "materialize", "genome": genome.to_dict(),
+            "error": f"{type(exc).__name__}: {exc}",
+        })
+        return "", f"{type(exc).__name__}: {exc}"
+    if not source:
+        return "", "model returned an empty source"
+    return source, ""
+
+
+def _llm_genome_proposal(
+    state: EvolutionState,
+    role: RoleAgent,
+    base_hash: str,
+    context: str = "",
+) -> Genome | None:
+    """Ask the model for one source-aware genome proposal."""
+
+    try:
+        prompt = EVOLUTION_GENOME_PROMPT.format(
+            analysis=(state.get("loop_analysis", "") + "\n" + context),
+            source_code=state["source_code"],
+        )
+        response = role.invoke(prompt)
+        append_jsonl(state["work_dir"], "llm_calls.jsonl", {
+            "stage": "genome_proposal",
+            "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+            "response": response,
+        })
+        proposal = _json_object(response)
+        if proposal.get("operations"):
+            return Genome.from_dict({"base_source_hash": base_hash, "operations": proposal["operations"]})
+    except Exception as exc:
+        append_jsonl(state["work_dir"], "llm_calls.jsonl", {
+            "stage": "genome_proposal", "error": f"{type(exc).__name__}: {exc}",
+        })
+        return None
+    return None
+
+
+def evolution_prepare(state: EvolutionState) -> dict[str, Any]:
+    work_dir = Path(state["work_dir"]).resolve()
+    work_dir.mkdir(parents=True, exist_ok=True)
+    source = Path(state["source_path"]).resolve()
+    code = source.read_text(encoding="utf-8")
+    (work_dir / "source.c").write_text(code, encoding="utf-8")
+    (work_dir / "baseline.c").write_text(code, encoding="utf-8")
+    save_json(work_dir, "run.json", {
+        "source": str(source),
+        "search_mode": "evolutionary",
+        "variation_mode": state.get("variation_mode", "full"),
+        "stop_on_accept": state.get("stop_on_accept", True),
+        "seed": state["seed"],
+        "max_generations": state["max_generations"],
+        "population_size": state["population_size"],
+        "min_speedup": state.get("min_speedup", 1.05),
+    })
+    return {
+        "source_path": str(source),
+        "work_dir": str(work_dir),
+        "source_code": code,
+        "generation": 0,
+        "population": [],
+        "archive": [],
+        "history": [],
+        "best_code": code,
+        "status": "running",
+        "accepted": False,
+        "ever_accepted": False,
+    }
+
+
+def evolution_analyze(state: EvolutionState, role: RoleAgent) -> dict[str, Any]:
+    result = compile_code(state["source_code"], Path(state["work_dir"]) / "analysis.ll")
+    analysis = role.invoke(
+        f"Original source:\n```c\n{state['source_code']}\n```\n\nClang feedback:\n{result['stderr']}"
+    )
+    save_json(state["work_dir"], "compiler_feedback.json", result)
+    save_json(state["work_dir"], "loop_analysis.json", {"report": analysis})
+    return {"compiler_feedback": result["stderr"], "loop_analysis": analysis}
+
+
+def evolution_seed(state: EvolutionState, role: RoleAgent) -> dict[str, Any]:
+    rng = random.Random(state["seed"])
+    base_hash = source_digest(state["source_code"])
+    genomes = seed_genomes(base_hash, state["population_size"], rng)
+    # Give the model one opportunity to add a source-specific seed. The fixed
+    # templates remain available when the response is malformed or unavailable.
+    proposed = _llm_genome_proposal(state, role, base_hash)
+    if proposed is not None and proposed.digest not in {item.digest for item in genomes}:
+        genomes[-1] = proposed
+
+    population: list[dict[str, Any]] = []
+    materialize_role = role
+    for index, genome in enumerate(genomes[: state["population_size"]]):
+        individual = Individual(
+            identifier=f"g0-{index}", generation=0, genome=genome,
+        )
+        source_code, failure = _materialize_genome(state, genome, materialize_role)
+        individual.source_code = source_code
+        individual.failure = failure
+        population.append(individual.to_dict())
+    return {"population": population}
+
+
+def _evaluate_individual(
+    state: EvolutionState,
+    payload: dict[str, Any],
+    run_benchmark_stage: bool = True,
+) -> dict[str, Any]:
+    individual = Individual(
+        identifier=payload["identifier"],
+        generation=int(payload["generation"]),
+        genome=Genome.from_dict(payload["genome"]),
+        source_code=payload.get("source_code", ""),
+        parent_ids=tuple(payload.get("parent_ids", [])),
+        failure=payload.get("failure", ""),
+    )
+    candidate_dir = Path(state["work_dir"]) / f"generation_{individual.generation}" / individual.identifier
+    candidate_dir.mkdir(parents=True, exist_ok=True)
+    candidate_path = candidate_dir / "candidate.c"
+    candidate_path.write_text(individual.source_code, encoding="utf-8")
+    baseline_path = Path(state["work_dir"]) / "baseline.c"
+    if individual.failure or not individual.source_code:
+        evaluation = {
+            "compile_passed": False,
+            "verification_passed": False,
+            "sanitizer_passed": False,
+            "benchmark_passed": False,
+            "failure_stage": "materialization",
+            "error": individual.failure or "empty candidate source",
+            "passed": False,
+        }
+    else:
+        try:
+            evaluation = evaluate_candidate(
+                baseline_path,
+                candidate_path,
+                candidate_dir,
+                int(state["seed"]) + individual.generation,
+                float(state.get("min_speedup", 1.05)),
+                run_benchmark_stage=run_benchmark_stage,
+            )
+        except Exception as exc:
+            evaluation = {
+                "compile_passed": False,
+                "verification_passed": False,
+                "sanitizer_passed": False,
+                "benchmark_passed": False,
+                "failure_stage": "evaluation_exception",
+                "error": f"{type(exc).__name__}: {exc}",
+                "passed": False,
+            }
+    individual.evaluation = evaluation
+    individual.evaluation["source_changed"] = bool(
+        individual.source_code.strip() != state["source_code"].strip()
+    )
+    return individual.to_dict()
+
+
+def evolution_evaluate(state: EvolutionState) -> dict[str, Any]:
+    # Every individual has an isolated evaluation directory. Compilation,
+    # differential testing, and sanitizers run concurrently. Benchmarks run in
+    # a second sequential phase so their pinned-CPU measurements do not compete.
+    population = list(state.get("population", []))
+    workers = min(max(1, int(state.get("max_workers", 4))), max(1, len(population)))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [executor.submit(_evaluate_individual, state, item, False) for item in population]
+        evaluated = [future.result() for future in futures]
+    for item in evaluated:
+        evaluation = item["evaluation"]
+        candidate_dir = Path(state["work_dir"]) / f"generation_{item['generation']}" / item["identifier"]
+        if evaluation.get("benchmark_skipped"):
+            try:
+                benchmark = run_benchmark(
+                    Path(state["work_dir"]) / "baseline.c",
+                    candidate_dir / "candidate.c",
+                    candidate_dir,
+                    int(state["seed"]) + int(item["generation"]),
+                    ["-O3"],
+                    float(state.get("min_speedup", 1.05)),
+                )
+            except Exception as exc:
+                benchmark = {
+                    "passed": False,
+                    "stage": "exception",
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            evaluation["benchmark"] = benchmark
+            evaluation["benchmark_passed"] = bool(benchmark.get("passed"))
+            for key in ("min_speedup", "p95_limit", "baseline_ms", "candidate_ms", "baseline_p95_ms", "candidate_p95_ms", "speedup", "samples"):
+                if key in benchmark:
+                    evaluation[key] = benchmark[key]
+            evaluation["failure_stage"] = "" if evaluation["benchmark_passed"] else "benchmark"
+            evaluation["passed"] = evaluation["benchmark_passed"]
+            evaluation.pop("benchmark_skipped", None)
+        evaluation["fitness"] = fitness_value(evaluation)
+        save_json(candidate_dir, "evaluation.json", evaluation)
+    save_json(state["work_dir"], f"population_{state['generation']}.json", evaluated)
+    return {"population": evaluated}
+
+
+def evolution_update_archive(state: EvolutionState) -> dict[str, Any]:
+    individuals = [
+        Individual(
+            identifier=item["identifier"], generation=int(item["generation"]),
+            genome=Genome.from_dict(item["genome"]), source_code=item.get("source_code", ""),
+            parent_ids=tuple(item.get("parent_ids", [])), evaluation=dict(item.get("evaluation", {})),
+            failure=item.get("failure", ""),
+        )
+        for item in state.get("population", [])
+    ]
+    individuals = deduplicate_individuals(individuals)
+    elites = select_elites(individuals, 1)
+    archive = list(state.get("archive", []))
+    if elites:
+        best = elites[0]
+        archive.append(best.to_dict())
+        best_evaluation = best.evaluation
+    else:
+        best_evaluation = {}
+    config = EvolutionConfig(
+        min_speedup=float(state.get("min_speedup", 1.05)),
+        p95_limit=float(state.get("p95_limit", 1.05)),
+    )
+    accepted = any(evolution_accepted(item.evaluation, config) for item in individuals)
+    ever_accepted = bool(state.get("ever_accepted", False) or accepted)
+    accepted_items = [item for item in individuals if evolution_accepted(item.evaluation, config)]
+    best_code = state["best_code"]
+    best_evaluation = dict(state.get("best_evaluation", {}))
+    if accepted_items:
+        accepted_best = select_elites(accepted_items, 1)[0]
+        if not best_evaluation or ranking_key(accepted_best.evaluation) > ranking_key(best_evaluation):
+            best_code = accepted_best.source_code
+            best_evaluation = accepted_best.evaluation
+    history = list(state.get("history", []))
+    history.append({
+        "generation": state["generation"],
+        "population_size": len(individuals),
+        "valid_count": sum(1 for item in individuals if item.evaluation.get("verification_passed") and item.evaluation.get("sanitizer_passed")),
+        "accepted": accepted,
+        "ever_accepted": ever_accepted,
+        "best_speedup": best_evaluation.get("speedup"),
+        "best_fitness": fitness_value(best_evaluation) if best_evaluation else None,
+    })
+    save_json(state["work_dir"], "archive.json", archive)
+    return {
+        "population": [item.to_dict() for item in individuals],
+        "archive": archive,
+        "history": history,
+        "best_code": best_code,
+        "best_evaluation": best_evaluation,
+        "accepted": accepted,
+        "ever_accepted": ever_accepted,
+    }
+
+
+def evolution_route(state: EvolutionState) -> str:
+    if int(state.get("generation", 0)) + 1 >= int(state["max_generations"]):
+        return "finish"
+    if state.get("stop_on_accept", True) and state.get("accepted"):
+        return "finish"
+    return "continue"
+
+
+def evolution_reproduce(state: EvolutionState, role: RoleAgent) -> dict[str, Any]:
+    rng = random.Random(int(state["seed"]) + int(state["generation"]) + 1)
+    current = [
+        Individual(
+            identifier=item["identifier"], generation=int(item["generation"]),
+            genome=Genome.from_dict(item["genome"]), source_code=item.get("source_code", ""),
+            parent_ids=tuple(item.get("parent_ids", [])), evaluation=dict(item.get("evaluation", {})),
+            failure=item.get("failure", ""),
+        )
+        for item in state.get("population", [])
+    ]
+    elite_count = min(int(state.get("elite_count", 2)), len(current))
+    generation = int(state["generation"]) + 1
+    variation_mode = state.get("variation_mode", "full")
+    if variation_mode == "none":
+        next_generation = [Individual(
+            identifier=f"g{generation}-replay-{index}", generation=generation,
+            genome=item.genome, source_code=item.source_code,
+            parent_ids=(item.identifier,),
+        ) for index, item in enumerate(current[: int(state["population_size"])])]
+        return {"population": [item.to_dict() for item in next_generation], "generation": generation, "accepted": False}
+
+    elites = select_elites(current, elite_count)
+    next_generation: list[Individual] = []
+    for index, elite in enumerate(elites):
+        next_generation.append(Individual(
+            identifier=f"g{generation}-elite-{index}", generation=generation,
+            genome=elite.genome, source_code=elite.source_code,
+            parent_ids=(elite.identifier,),
+        ))
+
+    seen = {item.genome_hash for item in next_generation}
+    crossover_rate = float(state.get("crossover_rate", 0.3))
+    mutation_rate = float(state.get("mutation_rate", 0.6))
+    immigrant_rate = float(state.get("immigrant_rate", 0.1))
+    attempts = 0
+    while len(next_generation) < int(state["population_size"]) and attempts < int(state["population_size"]) * 10:
+        attempts += 1
+        parent_a = tournament(current, rng)
+        if rng.random() < crossover_rate:
+            parent_b = tournament(current, rng)
+            genome = crossover_genomes(parent_a.genome, parent_b.genome, rng)
+            parents = (parent_a.identifier, parent_b.identifier)
+        else:
+            genome = parent_a.genome
+            parents = (parent_a.identifier,)
+        if rng.random() < mutation_rate:
+            genome = mutate_genome(genome, rng)
+        if rng.random() < immigrant_rate:
+            genome = seed_genomes(genome.base_source_hash, 2, rng)[-1]
+        if genome.digest in seen:
+            continue
+        seen.add(genome.digest)
+        source_code, failure = _materialize_genome(state, genome, role)
+        next_generation.append(Individual(
+            identifier=f"g{generation}-c{len(next_generation)}", generation=generation,
+            genome=genome, source_code=source_code, parent_ids=parents, failure=failure,
+        ))
+    return {"population": [item.to_dict() for item in next_generation], "generation": generation, "accepted": False}
+
+
+def evolution_finalize(state: EvolutionState) -> dict[str, Any]:
+    work_dir = Path(state["work_dir"])
+    best_code = state.get("best_code") or state["source_code"]
+    best_path = work_dir / "optimized.c"
+    best_path.write_text(best_code, encoding="utf-8")
+    (work_dir / "evolution_history.jsonl").write_text(
+        "\n".join(json.dumps(item, ensure_ascii=False) for item in state.get("history", [])) + "\n",
+        encoding="utf-8",
+    )
+    result = {
+        "best_code": best_code,
+        "best_source_path": str(best_path),
+        "accepted": bool(state.get("ever_accepted", state.get("accepted"))),
+        "evaluation": state.get("best_evaluation", {}),
+        "status": "finished",
+        "reason": "candidate accepted by all gates" if state.get("ever_accepted", state.get("accepted")) else "no candidate passed all gates",
+    }
+    save_json(work_dir, "result.json", result)
+    return result
+
+
+def build_evolution_graph(model: Any):
+    analysis_role = RoleAgent(model, LOOP_ANALYSIS_PROMPT)
+    materialize_role = RoleAgent(model, "")
+    graph = StateGraph(EvolutionState)
+    graph.add_node("prepare", evolution_prepare)
+    graph.add_node("analyze_baseline", lambda state: evolution_analyze(state, analysis_role))
+    graph.add_node("seed_population", lambda state: evolution_seed(state, materialize_role))
+    graph.add_node("evaluate_population", evolution_evaluate)
+    graph.add_node("update_archive", evolution_update_archive)
+    graph.add_node("reproduce_population", lambda state: evolution_reproduce(state, materialize_role))
+    graph.add_node("finalize", evolution_finalize)
+    graph.add_edge(START, "prepare")
+    graph.add_edge("prepare", "analyze_baseline")
+    graph.add_edge("analyze_baseline", "seed_population")
+    graph.add_edge("seed_population", "evaluate_population")
+    graph.add_edge("evaluate_population", "update_archive")
+    graph.add_conditional_edges(
+        "update_archive", evolution_route,
+        {"continue": "reproduce_population", "finish": "finalize"},
+    )
+    graph.add_edge("reproduce_population", "evaluate_population")
+    graph.add_edge("finalize", END)
+    return graph.compile()
+
+
 def build_graph(model: Any):
     analysis_role = RoleAgent(model, LOOP_ANALYSIS_PROMPT)
     transform_role = RoleAgent(model, "")
@@ -314,10 +787,40 @@ def make_auto_vectorize(model: Any):
         seed: int = 2026,
         max_iterations: int = 10,
         min_speedup: float = 1.05,
+        search_mode: str = "single",
+        population_size: int = 8,
+        max_generations: int = 5,
+        elite_count: int = 2,
+        mutation_rate: float = 0.6,
+        crossover_rate: float = 0.3,
+        variation_mode: str = "full",
+        continue_after_accept: bool = False,
     ) -> dict[str, Any]:
-        """Optimize one C source file with compile, differential, sanitizer, and benchmark gates."""
+        """Optimize one C source file with validation gates and optional evolutionary search."""
         source = resolve_workspace_path(source_path)
         work = resolve_workspace_path(work_dir)
+        if search_mode not in {"single", "evolutionary"}:
+            raise ValueError("search_mode must be 'single' or 'evolutionary'")
+        if search_mode == "evolutionary":
+            if variation_mode not in {"full", "none"}:
+                raise ValueError("invalid variation_mode")
+            if population_size < 2:
+                raise ValueError("population_size must be at least 2")
+            if max_generations < 1:
+                raise ValueError("max_generations must be at least 1")
+            if elite_count < 0 or elite_count >= population_size:
+                raise ValueError("elite_count must be non-negative and smaller than population_size")
+            if not 0 <= mutation_rate <= 1 or not 0 <= crossover_rate <= 1:
+                raise ValueError("mutation_rate and crossover_rate must be between 0 and 1")
+            return build_evolution_graph(model).invoke({
+                "source_path": str(source), "work_dir": str(work), "seed": seed,
+                "max_generations": max_generations, "population_size": population_size,
+                "elite_count": elite_count, "mutation_rate": mutation_rate,
+                "crossover_rate": crossover_rate, "immigrant_rate": 0.1,
+                "variation_mode": variation_mode,
+                "stop_on_accept": not continue_after_accept,
+                "min_speedup": min_speedup, "p95_limit": 1.05, "max_workers": 4,
+            })
         prefix = f"{shlex.quote(sys.executable)} {shlex.quote(str(HARNESS))}"
         return build_graph(model).invoke({
             "source_path": str(source), "work_dir": str(work), "seed": seed, "max_iterations": max_iterations,
@@ -368,7 +871,24 @@ def main() -> None:
     parser.add_argument("--work-dir", default=".autovec-runs")
     parser.add_argument("--max-iterations", type=int, default=10)
     parser.add_argument("--min-speedup", type=float, default=1.05)
+    parser.add_argument("--search-mode", choices=["single", "evolutionary"], default="single")
+    parser.add_argument("--population-size", type=int, default=8)
+    parser.add_argument("--max-generations", type=int, default=5)
+    parser.add_argument("--elite-count", type=int, default=2)
+    parser.add_argument("--mutation-rate", type=float, default=0.6)
+    parser.add_argument("--crossover-rate", type=float, default=0.3)
+    parser.add_argument("--variation-mode", choices=["full", "none"], default="full")
+    parser.add_argument("--continue-after-accept", action="store_true",
+                        help="run all generations even after a candidate passes the gates")
     args = parser.parse_args()
+    if args.search_mode == "evolutionary" and args.population_size < 2:
+        parser.error("--population-size must be at least 2")
+    if args.search_mode == "evolutionary" and args.max_generations < 1:
+        parser.error("--max-generations must be at least 1")
+    if args.search_mode == "evolutionary" and (args.elite_count < 0 or args.elite_count >= args.population_size):
+        parser.error("--elite-count must be non-negative and smaller than population size")
+    if args.search_mode == "evolutionary" and (not 0 <= args.mutation_rate <= 1 or not 0 <= args.crossover_rate <= 1):
+        parser.error("mutation and crossover rates must be between 0 and 1")
     agent = create_agent()
     cases = choose_cases(args.source, args.run_all, args.seed)
     for index, case in enumerate(cases):
@@ -376,7 +896,12 @@ def main() -> None:
         work_dir = (PROJECT_ROOT / args.work_dir / f"{case.stem}-{run_seed}").resolve()
         prompt = (f"Optimize {case.resolve()} with seed={run_seed}. Use work_dir={work_dir}. "
                   f"Call auto_vectorize with source_path={case.resolve()}, work_dir={work_dir}, "
-                  f"seed={run_seed}, max_iterations={args.max_iterations}, min_speedup={args.min_speedup}.")
+                  f"seed={run_seed}, max_iterations={args.max_iterations}, min_speedup={args.min_speedup}, "
+                  f"search_mode={args.search_mode}, population_size={args.population_size}, "
+                  f"max_generations={args.max_generations}, elite_count={args.elite_count}, "
+                  f"mutation_rate={args.mutation_rate}, crossover_rate={args.crossover_rate}, "
+                  f"continue_after_accept={args.continue_after_accept}.")
+        prompt = prompt[:-1] + f", variation_mode={args.variation_mode}."
         try:
             result = agent.invoke({"messages": [{"role": "user", "content": prompt}]})
             print(result["messages"][-1].content)
