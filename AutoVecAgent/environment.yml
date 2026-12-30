@@ -1,0 +1,11 @@
+name: autovec-agent
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - pip
+  - clang
+  - pip:
+      - -e ./deepagents
+      - langchain-openai>=1.8,<2
+      - python-dotenv>=1.1,<2
