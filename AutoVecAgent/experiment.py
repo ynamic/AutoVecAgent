@@ -161,24 +161,16 @@ def main() -> int:
     selection = parser.add_mutually_exclusive_group(required=True)
     selection.add_argument("--case", help="case name such as s1113 or a .c path")
     selection.add_argument("--all", action="store_true", help="run every test case")
-    parser.add_argument("--budget", "--max-iterations", dest="budget", type=int, default=10,
-                        help="optimization attempts per case, default: 10")
+    parser.add_argument("--budget", type=int, default=10,
+                        help="optimization rounds per case, default: 10")
     parser.add_argument("--min-speedup", type=float, default=1.05,
                         help="minimum accepted speedup, default: 1.05")
-    parser.add_argument("--search-mode", choices=["single", "evolutionary"], default="single",
-                        help="optimization strategy, default: single")
+    parser.add_argument("--search-mode", choices=["single", "evolutionary", "compare"], default="single",
+                        help="single, evolutionary, or compare both strategies")
     parser.add_argument("--population-size", type=int, default=8,
                         help="evolutionary population size, default: 8")
-    parser.add_argument("--max-generations", type=int, default=None,
-                        help="evolutionary generations, defaults to --budget")
     parser.add_argument("--elite-count", type=int, default=2,
                         help="evolutionary elites, default: 2")
-    parser.add_argument("--variation-mode", choices=["full", "none"], default="full",
-                        help="ablation mode for crossover/mutation, default: full")
-    parser.add_argument("--ablation", action="store_true",
-                        help="run paired full/none experiments")
-    parser.add_argument("--replicates", type=int, default=1,
-                        help="paired seed replicates, default: 1")
     parser.add_argument("--seed", type=int, default=2026, help="base seed, incremented per case")
     parser.add_argument("--work-dir", default=".autovec-experiments",
                         help="directory for run artifacts and summary.json")
@@ -192,19 +184,10 @@ def main() -> int:
         parser.error("--min-speedup must be positive")
     if args.timeout < 1:
         parser.error("--timeout must be at least 1 second")
-    if args.replicates < 1:
-        parser.error("--replicates must be at least 1")
-    generation_budget = args.max_generations if args.max_generations is not None else args.budget
-    if args.search_mode == "evolutionary" and args.population_size < 2:
+    if args.search_mode in {"evolutionary", "compare"} and args.population_size < 2:
         parser.error("--population-size must be at least 2")
-    if args.search_mode == "evolutionary" and generation_budget < 1:
-        parser.error("--max-generations must be at least 1")
-    if args.search_mode == "evolutionary" and (args.elite_count < 0 or args.elite_count >= args.population_size):
+    if args.search_mode in {"evolutionary", "compare"} and (args.elite_count < 0 or args.elite_count >= args.population_size):
         parser.error("--elite-count must be non-negative and smaller than population size")
-    if args.ablation and args.search_mode != "evolutionary":
-        parser.error("--ablation requires --search-mode evolutionary")
-    if args.ablation and generation_budget < 2:
-        parser.error("--ablation requires at least 2 generations")
 
     try:
         cases = selected_cases(args.case, args.all)
@@ -217,84 +200,94 @@ def main() -> int:
     work_root = work_root.resolve()
     work_root.mkdir(parents=True, exist_ok=True)
 
-    requested_budget = generation_budget if args.search_mode == "evolutionary" else args.budget
-    variation_modes = ["full", "none"] if args.ablation else [args.variation_mode]
+    strategies = [("evolutionary", "full"), ("single", "")]
+    if args.search_mode != "compare":
+        strategies = [(args.search_mode, "full" if args.search_mode == "evolutionary" else "")]
     print(
-        f"cases={len(cases)} budget={requested_budget} min_speedup={args.min_speedup:.2f} "
-        f"seed={args.seed} mode={args.search_mode} variations={','.join(variation_modes)} "
-        f"replicates={args.replicates}"
+        f"cases={len(cases)} budget={args.budget} min_speedup={args.min_speedup:.2f} "
+        f"seed={args.seed} modes={','.join(mode for mode, _ in strategies)}"
     )
     results: list[dict[str, Any]] = []
     had_process_error = False
+    total_runs = len(cases) * len(strategies)
+    completed_runs = 0
     for index, case in enumerate(cases):
-        for replicate in range(args.replicates):
-            run_seed = args.seed + index * args.replicates + replicate
-            for variation_mode in variation_modes:
-                mode_root = work_root / variation_mode if args.ablation else work_root
-                run_dir = mode_root / f"{case.stem}-{run_seed}"
-                run_dir.mkdir(parents=True, exist_ok=True)
-                command = [
-                    agent_python(), str(AGENT), str(case),
-                    "--seed", str(run_seed), "--max-iterations", str(args.budget),
-                    "--min-speedup", str(args.min_speedup), "--search-mode", args.search_mode,
-                    "--population-size", str(args.population_size),
-                    "--max-generations", str(generation_budget), "--elite-count", str(args.elite_count),
-                    "--variation-mode", variation_mode, "--work-dir", str(mode_root),
-                ]
-                if args.ablation:
-                    command.append("--continue-after-accept")
-                try:
-                    process = subprocess.run(
-                        command, cwd=PROJECT_ROOT, capture_output=True, text=True,
-                        timeout=args.timeout, check=False,
-                    )
-                    (run_dir / "agent.log").write_text(
-                        process.stdout + ("\n[stderr]\n" + process.stderr if process.stderr else ""),
-                        encoding="utf-8",
-                    )
-                    if process.returncode != 0:
-                        had_process_error = True
-                    result = summarize(case, run_dir, process)
-                except subprocess.TimeoutExpired as exc:
+        run_seed = args.seed + index
+        for search_mode, variation_mode in strategies:
+            run_number = completed_runs + 1
+            print(
+                f"[{run_number}/{total_runs}] running case={case.name} mode={search_mode} seed={run_seed}",
+                flush=True,
+            )
+            mode_root = work_root / search_mode if args.search_mode == "compare" else work_root
+            run_dir = mode_root / f"{case.stem}-{run_seed}"
+            run_dir.mkdir(parents=True, exist_ok=True)
+            max_iterations = args.budget * args.population_size if search_mode == "single" and args.search_mode == "compare" else args.budget
+            command = [
+                agent_python(), str(AGENT), str(case),
+                "--seed", str(run_seed), "--max-iterations", str(max_iterations),
+                "--min-speedup", str(args.min_speedup), "--search-mode", search_mode,
+                "--population-size", str(args.population_size),
+                "--max-generations", str(args.budget), "--elite-count", str(args.elite_count),
+                "--work-dir", str(mode_root),
+            ]
+            if variation_mode:
+                command.extend(["--variation-mode", variation_mode])
+            if args.search_mode == "compare":
+                command.append("--continue-after-accept")
+            try:
+                process = subprocess.run(
+                    command, cwd=PROJECT_ROOT, capture_output=True, text=True,
+                    timeout=args.timeout, check=False,
+                )
+                (run_dir / "agent.log").write_text(
+                    process.stdout + ("\n[stderr]\n" + process.stderr if process.stderr else ""),
+                    encoding="utf-8",
+                )
+                if process.returncode != 0:
                     had_process_error = True
-                    stdout = output_text(exc.stdout)
-                    stderr = output_text(exc.stderr)
-                    output = stdout + ("\n[stderr]\n" + stderr if stderr else "")
-                    (run_dir / "agent.log").write_text(output, encoding="utf-8")
-                    result = summarize(case, run_dir, None, f"timeout after {args.timeout}s")
-                except OSError as exc:
-                    had_process_error = True
-                    result = summarize(case, run_dir, None, f"{type(exc).__name__}: {exc}")
-                result["replicate"] = replicate
-                result["variation_mode"] = variation_mode
-                result["remaining_budget"] = max(0, requested_budget - result["iterations"])
-                results.append(result)
-                print_summary(result)
+                result = summarize(case, run_dir, process)
+            except subprocess.TimeoutExpired as exc:
+                had_process_error = True
+                stdout = output_text(exc.stdout)
+                stderr = output_text(exc.stderr)
+                output = stdout + ("\n[stderr]\n" + stderr if stderr else "")
+                (run_dir / "agent.log").write_text(output, encoding="utf-8")
+                result = summarize(case, run_dir, None, f"timeout after {args.timeout}s")
+            except OSError as exc:
+                had_process_error = True
+                result = summarize(case, run_dir, None, f"{type(exc).__name__}: {exc}")
+            result["search_mode"] = search_mode
+            result["variation_mode"] = variation_mode
+            result["remaining_budget"] = max(0, max_iterations - result["iterations"])
+            results.append(result)
+            print_summary(result)
+            completed_runs += 1
 
     comparisons: list[dict[str, Any]] = []
     paired_benchmarks: list[dict[str, Any]] = []
-    if args.ablation:
-        grouped: dict[tuple[str, int], dict[str, dict[str, Any]]] = {}
+    if args.search_mode == "compare":
+        grouped: dict[str, dict[str, dict[str, Any]]] = {}
         for result in results:
-            grouped.setdefault((result["source"], result["replicate"]), {})[result["variation_mode"]] = result
-        for (source, replicate), group in sorted(grouped.items()):
-            full = group.get("full", {})
-            none = group.get("none", {})
-            full_speedup = full.get("speedup")
-            none_speedup = none.get("speedup")
+            grouped.setdefault(result["source"], {})[result["search_mode"]] = result
+        for source, group in sorted(grouped.items()):
+            evolutionary = group.get("evolutionary", {})
+            single = group.get("single", {})
+            evolutionary_speedup = evolutionary.get("speedup")
+            single_speedup = single.get("speedup")
             paired: dict[str, Any] = {}
-            if full.get("work_dir") and none.get("work_dir"):
-                full_candidate = Path(full["work_dir"]) / "optimized.c"
-                none_candidate = Path(none["work_dir"]) / "optimized.c"
-                baseline = Path(full["work_dir"]) / "baseline.c"
-                if baseline.is_file() and full_candidate.is_file() and none_candidate.is_file():
-                    paired_dir = work_root / "paired" / f"{Path(source).stem}-{replicate}"
+            if evolutionary.get("work_dir") and single.get("work_dir"):
+                evolutionary_candidate = Path(evolutionary["work_dir"]) / "optimized.c"
+                single_candidate = Path(single["work_dir"]) / "optimized.c"
+                baseline = Path(evolutionary["work_dir"]) / "baseline.c"
+                if baseline.is_file() and evolutionary_candidate.is_file() and single_candidate.is_file():
+                    paired_dir = work_root / "paired" / Path(source).stem
                     try:
                         paired = run_paired_benchmark(
                             baseline,
-                            {"full": full_candidate, "none": none_candidate},
+                            {"evolutionary": evolutionary_candidate, "single": single_candidate},
                             paired_dir,
-                            int(full.get("seed") or args.seed),
+                            int(evolutionary.get("seed") or args.seed),
                             ["-O3"],
                             args.min_speedup,
                         )
@@ -304,35 +297,31 @@ def main() -> int:
                         json.dumps(paired, ensure_ascii=False, indent=2), encoding="utf-8"
                     )
                     paired_benchmarks.append({
-                        "case": Path(source).name, "replicate": replicate, "result": paired,
+                        "case": Path(source).name, "result": paired,
                     })
-                    full_speedup = paired.get("candidates", {}).get("full", {}).get("speedup")
-                    none_speedup = paired.get("candidates", {}).get("none", {}).get("speedup")
+                    evolutionary_speedup = paired.get("candidates", {}).get("evolutionary", {}).get("speedup")
+                    single_speedup = paired.get("candidates", {}).get("single", {}).get("speedup")
             comparisons.append({
                 "source": source,
                 "case": Path(source).name,
-                "replicate": replicate,
-                "seed": full.get("seed"),
-                "full_speedup": full_speedup,
-                "none_speedup": none_speedup,
-                "speedup_delta": None if full_speedup is None or none_speedup is None else full_speedup - none_speedup,
-                "full_accepted": bool(full.get("accepted")),
-                "none_accepted": bool(none.get("accepted")),
-                "full_better": bool(full_speedup is not None and none_speedup is not None and full_speedup > none_speedup),
+                "seed": evolutionary.get("seed"),
+                "evolutionary_speedup": evolutionary_speedup,
+                "single_speedup": single_speedup,
+                "speedup_delta": None if evolutionary_speedup is None or single_speedup is None else evolutionary_speedup - single_speedup,
+                "evolutionary_accepted": bool(evolutionary.get("accepted")),
+                "single_accepted": bool(single.get("accepted")),
+                "evolutionary_better": bool(evolutionary_speedup is not None and single_speedup is not None and evolutionary_speedup > single_speedup),
                 "paired": bool(paired),
             })
 
     summary = {
-        "budget": requested_budget,
+        "budget": args.budget,
         "search_mode": args.search_mode,
         "population_size": args.population_size,
-        "max_generations": generation_budget,
+        "elite_count": args.elite_count,
         "min_speedup": args.min_speedup,
         "p95_limit": 1.05,
         "seed": args.seed,
-        "ablation": args.ablation,
-        "replicates": args.replicates,
-        "variation_modes": variation_modes,
         "results": results,
         "comparisons": comparisons,
         "paired_benchmarks": paired_benchmarks,

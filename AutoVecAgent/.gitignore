@@ -1,8 +1,12 @@
 .env
 .autovec-runs/
+.autovec-runs*/
 .autovec-experiments/
+.autovec-experiment-one
 .venv/
 .vectorizer-run/
 .test-run/
 __pycache__/
 *.py[cod]
+/tests
+/results

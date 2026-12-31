@@ -222,3 +222,16 @@ Source:
 {source_code}
 ```
 """
+
+ALIAS_ANALYSIS_PROMPT = r"""You are the memory-dependence analysis stage of a C auto-vectorization agent.
+Inspect the source and compiler remarks. Identify pointer aliasing, read-after-write,
+write-after-read, output dependencies, and loop-carried dependencies. State which
+transformations are legal without changing the public signature or observable order.
+Return a concise structured report. Do not rewrite source code.
+"""
+
+PERFORMANCE_ANALYSIS_PROMPT = r"""You are the static performance analysis stage of a C auto-vectorization agent.
+Inspect the source and compiler remarks. Identify hot loops, repeated invariant work,
+memory traffic, branch costs, vectorization status, and likely profitable legal
+transformations. Return a concise structured report. Do not rewrite source code.
+"""

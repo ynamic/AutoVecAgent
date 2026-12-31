@@ -6,10 +6,10 @@ import argparse
 import hashlib
 import json
 import os
-import operator
 import random
 import re
 import shlex
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -54,6 +54,8 @@ from prompts import (
     ITERATION_RULES,
     EVOLUTION_GENOME_PROMPT,
     EVOLUTION_MATERIALIZATION_PROMPT,
+    ALIAS_ANALYSIS_PROMPT,
+    PERFORMANCE_ANALYSIS_PROMPT,
 )
 
 AGENT_PLAN_BASE_URL = "https://ark.cn-beijing.volces.com/api/plan/v3"
@@ -61,6 +63,17 @@ AGENT_PLAN_MODEL = "ark-code-latest"
 TEST_CASE_DIR = PROJECT_ROOT / "test_case"
 HARNESS = PROJECT_ROOT / "harness.py"
 load_dotenv(PROJECT_ROOT / ".env")
+
+
+def merge_fanout_results(
+    current: list[dict[str, Any]] | None,
+    update: list[dict[str, Any]] | dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Reducer for Send fan-out results with an explicit generation reset."""
+
+    if isinstance(update, dict) and "__replace__" in update:
+        return list(update["__replace__"])
+    return list(current or []) + list(update or [])
 
 
 class VectorizerState(TypedDict, total=False):
@@ -106,7 +119,6 @@ class EvolutionState(TypedDict, total=False):
     seed: int
     min_speedup: float
     p95_limit: float
-    max_workers: int
     population: list[dict[str, Any]]
     archive: list[dict[str, Any]]
     history: list[dict[str, Any]]
@@ -118,6 +130,9 @@ class EvolutionState(TypedDict, total=False):
     accepted: bool
     status: str
     reason: str
+    analysis_results: Annotated[list[dict[str, Any]], merge_fanout_results]
+    materialized_results: Annotated[list[dict[str, Any]], merge_fanout_results]
+    candidate_results: Annotated[list[dict[str, Any]], merge_fanout_results]
 
 
 class RoleAgent:
@@ -186,6 +201,26 @@ def append_jsonl(work_dir: str, filename: str, value: Any) -> None:
     path = Path(work_dir, filename)
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(value, ensure_ascii=False, default=str) + "\n")
+
+
+def create_checkpointer(work_dir: str | Path | None) -> Any:
+    """Create a persistent LangGraph checkpoint when the SQLite extra exists."""
+
+    if work_dir is None:
+        return None
+    path = Path(work_dir).resolve()
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        from langgraph.checkpoint.sqlite import SqliteSaver
+
+        connection = sqlite3.connect(str(path / "graph.sqlite"), check_same_thread=False)
+        checkpointer = SqliteSaver(connection)
+        checkpointer.setup()
+        return checkpointer
+    except (ImportError, ModuleNotFoundError):
+        from langgraph.checkpoint.memory import InMemorySaver
+
+        return InMemorySaver()
 
 
 def resolve_workspace_path(value: str) -> Path:
@@ -323,7 +358,7 @@ def decide(state: VectorizerState) -> dict[str, Any]:
                     "verification_passed": state.get("verification", {}).get("passed") is True,
                     "compiler_passed": compile_passed})
     run_dir = Path(state["work_dir"])
-    if accepted or iteration >= state["max_iterations"]:
+    if (accepted and state.get("stop_on_accept", True)) or iteration >= state["max_iterations"]:
         best_code = state["candidate_code"] if accepted else state["best_code"]
         best_path = run_dir / "optimized.c"
         best_path.write_text(best_code, encoding="utf-8")
@@ -451,14 +486,49 @@ def evolution_prepare(state: EvolutionState) -> dict[str, Any]:
     }
 
 
-def evolution_analyze(state: EvolutionState, role: RoleAgent) -> dict[str, Any]:
+def evolution_compile_baseline(state: EvolutionState) -> dict[str, Any]:
+    """Compile the baseline once before parallel analysis branches."""
+
     result = compile_code(state["source_code"], Path(state["work_dir"]) / "analysis.ll")
-    analysis = role.invoke(
-        f"Original source:\n```c\n{state['source_code']}\n```\n\nClang feedback:\n{result['stderr']}"
-    )
     save_json(state["work_dir"], "compiler_feedback.json", result)
-    save_json(state["work_dir"], "loop_analysis.json", {"report": analysis})
-    return {"compiler_feedback": result["stderr"], "loop_analysis": analysis}
+    return {"compiler_feedback": result["stderr"]}
+
+
+def dispatch_analysis(state: EvolutionState) -> list[Send]:
+    """Fan out independent compiler, dependence, and performance analysis tasks."""
+
+    source = f"```c\n{state['source_code']}\n```"
+    context = f"\n\nClang feedback:\n{state.get('compiler_feedback', '')}"
+    prompts = {
+        "loop": LOOP_ANALYSIS_PROMPT + f"\n\nSource:\n{source}{context}",
+        "alias": ALIAS_ANALYSIS_PROMPT + f"\n\nSource:\n{source}{context}",
+        "performance": PERFORMANCE_ANALYSIS_PROMPT + f"\n\nSource:\n{source}{context}",
+    }
+    return [Send("analyze_role", {"kind": kind, "prompt": prompt}) for kind, prompt in prompts.items()]
+
+
+def analyze_role_task(task: dict[str, Any], role: RoleAgent) -> dict[str, Any]:
+    try:
+        report = role.invoke(task["prompt"])
+        return {"analysis_results": [{"kind": task["kind"], "report": report, "passed": True}]}
+    except Exception as exc:
+        return {"analysis_results": [{
+            "kind": task["kind"], "report": "", "passed": False,
+            "error": f"{type(exc).__name__}: {exc}",
+        }]}
+
+
+def collect_analysis(state: EvolutionState) -> dict[str, Any]:
+    reports = sorted(state.get("analysis_results", []), key=lambda item: item.get("kind", ""))
+    analysis = "\n\n".join(
+        f"## {item.get('kind', 'analysis')}\n{item.get('report', '')}"
+        for item in reports
+    )
+    save_json(state["work_dir"], "loop_analysis.json", {"reports": reports, "report": analysis})
+    return {
+        "loop_analysis": analysis,
+        "analysis_results": {"__replace__": []},
+    }
 
 
 def evolution_seed(state: EvolutionState, role: RoleAgent) -> dict[str, Any]:
@@ -472,16 +542,84 @@ def evolution_seed(state: EvolutionState, role: RoleAgent) -> dict[str, Any]:
         genomes[-1] = proposed
 
     population: list[dict[str, Any]] = []
-    materialize_role = role
     for index, genome in enumerate(genomes[: state["population_size"]]):
         individual = Individual(
             identifier=f"g0-{index}", generation=0, genome=genome,
         )
-        source_code, failure = _materialize_genome(state, genome, materialize_role)
-        individual.source_code = source_code
-        individual.failure = failure
         population.append(individual.to_dict())
     return {"population": population}
+
+
+def dispatch_materialization(state: EvolutionState) -> list[Send]:
+    """Fan out one LangGraph task for every genome in the current population."""
+
+    return [
+        Send("materialize_candidate", {
+            "candidate": item,
+            "source_code": state["source_code"],
+            "work_dir": state["work_dir"],
+            "compiler_feedback": state.get("compiler_feedback", ""),
+            "loop_analysis": state.get("loop_analysis", ""),
+        })
+        for item in state.get("population", [])
+    ]
+
+
+def materialize_candidate(task: dict[str, Any], role: RoleAgent) -> dict[str, Any]:
+    """Materialize one genome in a Send branch."""
+
+    payload = dict(task["candidate"])
+    if payload.get("source_code"):
+        return {"materialized_results": [payload]}
+    genome = Genome.from_dict(payload["genome"])
+    minimal_state: EvolutionState = {
+        "source_code": task["source_code"],
+        "work_dir": task["work_dir"],
+        "compiler_feedback": task.get("compiler_feedback", ""),
+        "loop_analysis": task.get("loop_analysis", ""),
+    }
+    source_code, failure = _materialize_genome(minimal_state, genome, role)
+    payload["source_code"] = source_code
+    payload["failure"] = failure
+    return {"materialized_results": [payload]}
+
+
+def collect_materialized(state: EvolutionState) -> dict[str, Any]:
+    """Join materialization branches and restore population order."""
+
+    by_id = {item["identifier"]: item for item in state.get("materialized_results", [])}
+    population = [by_id.get(item["identifier"], item) for item in state.get("population", [])]
+    return {
+        "population": population,
+        "materialized_results": {"__replace__": []},
+    }
+
+
+def dispatch_evaluation(state: EvolutionState) -> list[Send]:
+    """Fan out one cheap compile/verify/sanitize task per materialized candidate."""
+
+    return [
+        Send("evaluate_candidate", {
+            "candidate": item,
+            "source_code": state["source_code"],
+            "work_dir": state["work_dir"],
+            "seed": state["seed"],
+            "min_speedup": state.get("min_speedup", 1.05),
+        })
+        for item in state.get("population", [])
+    ]
+
+
+def evaluate_candidate_task(task: dict[str, Any]) -> dict[str, Any]:
+    """Evaluate one candidate branch before the controlled benchmark phase."""
+
+    candidate = _evaluate_individual({
+        "source_code": task["source_code"],
+        "work_dir": task["work_dir"],
+        "seed": task["seed"],
+        "min_speedup": task.get("min_speedup", 1.05),
+    }, task["candidate"], run_benchmark_stage=False)
+    return {"candidate_results": [candidate]}
 
 
 def _evaluate_individual(
@@ -539,15 +677,17 @@ def _evaluate_individual(
     return individual.to_dict()
 
 
-def evolution_evaluate(state: EvolutionState) -> dict[str, Any]:
-    # Every individual has an isolated evaluation directory. Compilation,
-    # differential testing, and sanitizers run concurrently. Benchmarks run in
-    # a second sequential phase so their pinned-CPU measurements do not compete.
-    population = list(state.get("population", []))
-    workers = min(max(1, int(state.get("max_workers", 4))), max(1, len(population)))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-        futures = [executor.submit(_evaluate_individual, state, item, False) for item in population]
-        evaluated = [future.result() for future in futures]
+def benchmark_population(state: EvolutionState) -> dict[str, Any]:
+    """Run the expensive benchmark stage after fan-in, one candidate at a time."""
+
+    order = {
+        item["identifier"]: index
+        for index, item in enumerate(state.get("population", []))
+    }
+    evaluated = sorted(
+        state.get("candidate_results", []),
+        key=lambda item: order.get(item.get("identifier", ""), len(order)),
+    )
     for item in evaluated:
         evaluation = item["evaluation"]
         candidate_dir = Path(state["work_dir"]) / f"generation_{item['generation']}" / item["identifier"]
@@ -578,7 +718,10 @@ def evolution_evaluate(state: EvolutionState) -> dict[str, Any]:
         evaluation["fitness"] = fitness_value(evaluation)
         save_json(candidate_dir, "evaluation.json", evaluation)
     save_json(state["work_dir"], f"population_{state['generation']}.json", evaluated)
-    return {"population": evaluated}
+    return {
+        "population": evaluated,
+        "candidate_results": {"__replace__": []},
+    }
 
 
 def evolution_update_archive(state: EvolutionState) -> dict[str, Any]:
@@ -697,10 +840,9 @@ def evolution_reproduce(state: EvolutionState, role: RoleAgent) -> dict[str, Any
         if genome.digest in seen:
             continue
         seen.add(genome.digest)
-        source_code, failure = _materialize_genome(state, genome, role)
         next_generation.append(Individual(
             identifier=f"g{generation}-c{len(next_generation)}", generation=generation,
-            genome=genome, source_code=source_code, parent_ids=parents, failure=failure,
+            genome=genome, parent_ids=parents,
         ))
     return {"population": [item.to_dict() for item in next_generation], "generation": generation, "accepted": False}
 
@@ -726,32 +868,45 @@ def evolution_finalize(state: EvolutionState) -> dict[str, Any]:
     return result
 
 
-def build_evolution_graph(model: Any):
-    analysis_role = RoleAgent(model, LOOP_ANALYSIS_PROMPT)
+def build_evolution_graph(model: Any, work_dir: str | Path | None = None):
+    analysis_role = RoleAgent(model, "")
     materialize_role = RoleAgent(model, "")
     graph = StateGraph(EvolutionState)
     graph.add_node("prepare", evolution_prepare)
-    graph.add_node("analyze_baseline", lambda state: evolution_analyze(state, analysis_role))
+    graph.add_node("compile_baseline", evolution_compile_baseline)
+    graph.add_node("analyze_role", lambda task: analyze_role_task(task, analysis_role))
+    graph.add_node("collect_analysis", collect_analysis)
     graph.add_node("seed_population", lambda state: evolution_seed(state, materialize_role))
-    graph.add_node("evaluate_population", evolution_evaluate)
+    graph.add_node("collect_materialized", collect_materialized)
+    graph.add_node("materialize_candidate", lambda task: materialize_candidate(task, materialize_role))
+    graph.add_node("evaluate_candidate", evaluate_candidate_task)
+    graph.add_node("benchmark_population", benchmark_population)
     graph.add_node("update_archive", evolution_update_archive)
     graph.add_node("reproduce_population", lambda state: evolution_reproduce(state, materialize_role))
     graph.add_node("finalize", evolution_finalize)
     graph.add_edge(START, "prepare")
-    graph.add_edge("prepare", "analyze_baseline")
-    graph.add_edge("analyze_baseline", "seed_population")
-    graph.add_edge("seed_population", "evaluate_population")
-    graph.add_edge("evaluate_population", "update_archive")
+    graph.add_edge("prepare", "compile_baseline")
+    graph.add_conditional_edges("compile_baseline", dispatch_analysis, ["analyze_role"])
+    graph.add_edge("analyze_role", "collect_analysis")
+    graph.add_edge("collect_analysis", "seed_population")
+    graph.add_conditional_edges("seed_population", dispatch_materialization, ["materialize_candidate"])
+    graph.add_edge("materialize_candidate", "collect_materialized")
+    graph.add_conditional_edges("collect_materialized", dispatch_evaluation, ["evaluate_candidate"])
+    graph.add_edge("evaluate_candidate", "benchmark_population")
+    graph.add_edge("benchmark_population", "update_archive")
     graph.add_conditional_edges(
         "update_archive", evolution_route,
         {"continue": "reproduce_population", "finish": "finalize"},
     )
-    graph.add_edge("reproduce_population", "evaluate_population")
+    graph.add_conditional_edges("reproduce_population", dispatch_materialization, ["materialize_candidate"])
     graph.add_edge("finalize", END)
-    return graph.compile()
+    return graph.compile(
+        checkpointer=create_checkpointer(work_dir),
+        name="autovec-evolution",
+    )
 
 
-def build_graph(model: Any):
+def build_graph(model: Any, work_dir: str | Path | None = None):
     analysis_role = RoleAgent(model, LOOP_ANALYSIS_PROMPT)
     transform_role = RoleAgent(model, "")
     verification_role = RoleAgent(model, "")
@@ -776,7 +931,10 @@ def build_graph(model: Any):
     graph.add_edge("benchmark", "feedback")
     graph.add_edge("feedback", "decide")
     graph.add_conditional_edges("decide", route, {"continue": "analyze", "finish": END})
-    return graph.compile()
+    return graph.compile(
+        checkpointer=create_checkpointer(work_dir),
+        name="autovec-single",
+    )
 
 
 def make_auto_vectorize(model: Any):
@@ -812,23 +970,26 @@ def make_auto_vectorize(model: Any):
                 raise ValueError("elite_count must be non-negative and smaller than population_size")
             if not 0 <= mutation_rate <= 1 or not 0 <= crossover_rate <= 1:
                 raise ValueError("mutation_rate and crossover_rate must be between 0 and 1")
-            return build_evolution_graph(model).invoke({
+            graph = build_evolution_graph(model, work)
+            return graph.invoke({
                 "source_path": str(source), "work_dir": str(work), "seed": seed,
                 "max_generations": max_generations, "population_size": population_size,
                 "elite_count": elite_count, "mutation_rate": mutation_rate,
                 "crossover_rate": crossover_rate, "immigrant_rate": 0.1,
                 "variation_mode": variation_mode,
                 "stop_on_accept": not continue_after_accept,
-                "min_speedup": min_speedup, "p95_limit": 1.05, "max_workers": 4,
-            })
+                "min_speedup": min_speedup, "p95_limit": 1.05,
+            }, config={"configurable": {"thread_id": f"evolution-{source.stem}-{seed}"}})
         prefix = f"{shlex.quote(sys.executable)} {shlex.quote(str(HARNESS))}"
-        return build_graph(model).invoke({
+        graph = build_graph(model, work)
+        return graph.invoke({
             "source_path": str(source), "work_dir": str(work), "seed": seed, "max_iterations": max_iterations,
             "min_speedup": min_speedup,
+            "stop_on_accept": not continue_after_accept,
             "verify_command": f"{prefix} verify --baseline {work}/baseline.c --candidate {work}/candidate.c --work-dir {work} --seed {seed}",
             "sanitize_command": f"{prefix} sanitize --baseline {work}/baseline.c --candidate {work}/candidate.c --work-dir {work} --seed {seed}",
             "benchmark_command": f"{prefix} benchmark --baseline {work}/baseline.c --candidate {work}/candidate.c --work-dir {work} --seed {seed} --min-speedup {min_speedup}",
-        })
+        }, config={"configurable": {"thread_id": f"single-{source.stem}-{seed}"}})
     return auto_vectorize
 
 
@@ -879,7 +1040,7 @@ def main() -> None:
     parser.add_argument("--crossover-rate", type=float, default=0.3)
     parser.add_argument("--variation-mode", choices=["full", "none"], default="full")
     parser.add_argument("--continue-after-accept", action="store_true",
-                        help="run all generations even after a candidate passes the gates")
+                        help="use the full budget even after a candidate passes the gates")
     args = parser.parse_args()
     if args.search_mode == "evolutionary" and args.population_size < 2:
         parser.error("--population-size must be at least 2")

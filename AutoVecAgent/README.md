@@ -70,26 +70,18 @@ python experiment.py --case test_case/s231.c --budget 10
 python experiment.py --all --budget 10 --seed 2026
 ```
 
-Compare the evolutionary strategy across the corpus:
+Compare evolutionary search with single-candidate iteration across the corpus:
 
 ```bash
-python experiment.py --all --search-mode evolutionary \
-  --population-size 8 --max-generations 5 --seed 2026
+python experiment.py --all --search-mode compare \
+  --budget 3 --population-size 8 --elite-count 2 --seed 2026
 ```
 
-Run a paired ablation to test whether evolutionary variation contributes beyond
-the same population and validation budget:
-
-```bash
-python experiment.py --case s115 --search-mode evolutionary --ablation \
-  --replicates 5 --budget 3 --population-size 8 --elite-count 2 --seed 2040
-```
-
-The ablation runs `full` and `none` with the same case and seed. It writes paired
-speedup deltas and winner flags to
-`summary.json`. It also re-benchmarks the final best candidates against one
-shared baseline sample set. Use several replicates because benchmark noise can
-affect a single run.
+`compare` runs `evolutionary` with crossover and mutation against `single` with
+one candidate per iteration, using the same seed and total candidate budget.
+It writes paired speedup deltas and winner flags to `summary.json`, then
+re-benchmarks both final candidates against one shared baseline sample set.
+The benchmark harness repeats timing samples within each run.
 
 Results and per-case logs are written under `.autovec-experiments/`, with the
 aggregate at `.autovec-experiments/summary.json`. Use `--min-speedup` to change
@@ -110,17 +102,29 @@ LangGraph
                                       └──────── rejected candidate ───────────┘
 ```
 
-The evolutionary workflow adds a generation loop around a population of
+The evolutionary workflow is a LangGraph state machine around a population of
 candidates:
 
 ```text
-baseline analysis → seed population → evaluate population → archive elites
-                                      ↑                         │
-                                      └── crossover + mutation ─┘
+prepare → compile baseline → parallel analysis fan-out → seed population
+  → parallel materialization fan-out → parallel compile/verify/sanitize fan-out
+  → benchmark gate → archive/select → route
+       └── reproduce with crossover/mutation ────────────────┘
+                                      ↓
+                                  finalize
 ```
 
 Each candidate is stored under its generation directory with its genome, source
 file, compiler remarks, verification result, benchmark result, and fitness.
+
+The implementation uses LangGraph `Send` fan-out for the three independent
+analysis roles, candidate materialization, and compile/verification/sanitizer
+tasks. Reducers join each branch before the next stage. Benchmarking stays as a
+controlled fan-in stage because all samples share a pinned CPU and running
+benchmarks concurrently would make the measurements noisy. Each run creates
+`graph.sqlite` through the LangGraph SQLite checkpointer. The latest state can
+be inspected with `graph.get_state({"configurable": {"thread_id": ...}})` or
+resumed by invoking the same graph with the same thread ID.
 
 The transformation prompt follows dependency-analysis rules for loop
 splitting, loop distribution, loop reordering, temporaries, and branch removal.
@@ -147,3 +151,21 @@ is used by AutoVecAgent.
 
 The project keeps only the C inputs under `test_case/`. No external runtime
 scripts are used.
+
+## Selected experiment results
+
+The following examples are selected from runs that passed compilation,
+differential verification, sanitizers, and the configured performance gate. They
+highlight representative successful optimizations.
+
+| Case | Search mode | Speedup | Baseline p95 (ms) | Candidate p95 (ms) |
+| --- | --- | ---: | ---: | ---: |
+| `s1113.c` | evolutionary | **3.23x** | 0.1264 | 0.0376 |
+| `s1113.c` | single | **3.11x** | 0.1346 | 0.0367 |
+| `s1213.c` | single | **2.90x** | 0.2013 | 0.0671 |
+| `s1213.c` | evolutionary | **2.45x** | 0.2266 | 0.1111 |
+| `s1161.c` | single | **1.70x** | 0.2517 | 0.1118 |
+| `AllPointsEq.c` | evolutionary | **1.42x** | 0.0177 | 0.0172 |
+
+These are selected successful cases rather than an aggregate benchmark summary.
+The complete per-run artifacts remain under `results/` when available.
